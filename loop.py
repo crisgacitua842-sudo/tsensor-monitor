@@ -61,33 +61,74 @@ def _tiene_credenciales() -> bool:
     return bool(monitor.TSENSOR_USER and monitor.TSENSOR_PASS)
 
 
-def _contar_procesos() -> str:
-    """Procesos vivos y cupo del contenedor, para vigilar la fuga.
+# Si el contenedor llega a este porcentaje de su cupo de PIDs, el proceso se
+# mata a propósito: al morir python, tini (proceso 1) termina con él, el kernel
+# se lleva todo lo que quedaba y Railway levanta un contenedor nuevo con el cupo
+# libre. Sano se miden ~4 PIDs al final de un ciclo; un ciclo en curso usa ~150
+# (cuentan hilos), así que 50% deja margen de sobra sin falsas alarmas.
+# Es la red de seguridad para una fuga que NO sea la de los zombis: en dic-2026
+# el servicio pasó al menos una semana fallando el 100% de los ciclos con el
+# cupo en 985/1000 sin que nadie se enterara.
+PIDS_TOPE_PCT = float(os.environ.get("PIDS_TOPE_PCT", "50"))
+
+
+def _medir_procesos() -> dict:
+    """Procesos vivos, zombis y cupo de PIDs del contenedor.
 
     Un proceso efímero (GitHub Actions) es inmune a las fugas: nace y muere en
     cada revisión. Uno always-on no: el 15-sep-2026, tras 28 días seguidos
     corriendo, Chromium ya no podía crear su proceso hijo ("Failed to launch
     zygote process") con la memoria al 5% — o sea se acabaron los PIDs, no la
-    RAM. Por eso ahora se mide en cada ciclo y queda en el log.
+    RAM. Volvió a pasar en dic-2026 pese al barrido con pkill: eran zombis
+    (procesos ya terminados que nadie recogía), y a un zombi no se le puede
+    matar. Por eso se cuentan aparte.
     """
+    m = {"procesos": None, "zombis": None, "usados": None, "tope": None}
     try:
-        vivos = len([d for d in os.listdir("/proc") if d.isdigit()])
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
     except Exception:
-        return "no medible"
+        return m
 
-    detalle = f"{vivos} procesos"
+    m["procesos"] = len(pids)
+    zombis = 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                # El estado va justo después del nombre entre paréntesis, y el
+                # nombre puede traer espacios o paréntesis: se corta en el último ")".
+                estado = f.read().rsplit(")", 1)[1].split()[0]
+            if estado == "Z":
+                zombis += 1
+        except Exception:
+            continue  # el proceso terminó mientras se contaba
+    m["zombis"] = zombis
+
     for ruta in ("/sys/fs/cgroup/pids.current", "/sys/fs/cgroup/pids/pids.current"):
         try:
             with open(ruta) as f:
-                usados = f.read().strip()
-            tope_ruta = ruta.replace("current", "max")
-            with open(tope_ruta) as f:
+                m["usados"] = int(f.read().strip())
+            with open(ruta.replace("current", "max")) as f:
                 tope = f.read().strip()
-            detalle += f", PIDs del contenedor {usados}/{tope}"
+            m["tope"] = int(tope) if tope.isdigit() else None  # "max" = sin tope
             break
         except Exception:
             continue
+    return m
+
+
+def _describir_procesos(m: dict) -> str:
+    if m["procesos"] is None:
+        return "no medible"
+    detalle = f"{m['procesos']} procesos ({m['zombis']} zombis)"
+    if m["usados"] is not None:
+        detalle += f", PIDs del contenedor {m['usados']}/{m['tope'] or 'sin tope'}"
     return detalle
+
+
+def _cupo_agotandose(m: dict) -> bool:
+    if not m["usados"] or not m["tope"]:
+        return False
+    return m["usados"] * 100 >= m["tope"] * PIDS_TOPE_PCT
 
 
 def _matar_chromium_huerfano(motivo: str) -> None:
@@ -195,9 +236,9 @@ async def un_ciclo() -> None:
             "Se reintenta en el próximo turno.")
     except Exception as e:
         # monitor() relanza el error tras agotar sus 3 intentos. En GitHub Actions
-        # eso pintaba la corrida en rojo y se acababa ahí; acá NO puede matar el
-        # proceso: la política de reinicios de Railway tiene tope, así que una
-        # caída larga de T-Sensor dejaría el servicio apagado para siempre. El
+        # eso pintaba la corrida en rojo y se acababa ahí; acá no conviene matar
+        # el proceso por un error de T-Sensor: con una política ON_FAILURE los
+        # reinicios tienen tope y una caída larga dejaría el servicio apagado. El
         # vigilante externo sigue siendo healthchecks.io, vía el /fail que
         # monitor.py ya manda solo.
         log(f"  ❌ Ciclo fallido: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
@@ -205,7 +246,13 @@ async def un_ciclo() -> None:
     finally:
         vigilante.cancel()
         _matar_chromium_huerfano("fin de ciclo")
-        log(f"  Recursos: {_contar_procesos()}")
+        medida = _medir_procesos()
+        log(f"  Recursos: {_describir_procesos(medida)}")
+        if _cupo_agotandose(medida):
+            log(f"  🚨 Cupo de procesos sobre el {PIDS_TOPE_PCT:g}% — se mata el "
+                "proceso para que Railway lo levante de cero y libere el cupo.")
+            sys.stdout.flush()
+            os._exit(1)
 
 
 def _pedir_parada(signum, _frame) -> None:
@@ -221,6 +268,12 @@ async def main() -> None:
     modo = effects_guard.install(monitor, log=log)
     monitor.MAX_RETRIES = MONITOR_MAX_RETRIES
     log(f"Monitor T-Sensor always-on — cada {CHECK_INTERVAL_MIN:g} min — modo {modo.upper()}")
+    try:
+        with open("/proc/1/comm") as f:
+            log(f"Proceso 1 del contenedor: {f.read().strip()} (debe ser tini para que "
+                "no se acumulen zombis).")
+    except Exception:
+        pass
     if not _tiene_credenciales():
         log("⚠️ Faltan TSENSOR_USER / TSENSOR_PASS: se hará solo SONDEO de conectividad. "
             "Cárgalas en Railway para que empiece la marcha blanca de verdad.")
