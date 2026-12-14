@@ -1,10 +1,11 @@
 {
   "alerted": {
     "Viña del Mar Bodega - Reefer Exterior": "2026-12-14T13:01:07.293768-03:00",
-    "La Negra Bodega - Anden": "2026-12-14T14:21:05.973211-03:00",
     "La Negra Bodega - Fresco R1": "2026-12-14T14:50:44.504803-03:00",
     "La Negra Bodega - Fresco R2": "2026-12-14T17:40:58.572991-03:00",
-    "Viña del Mar Bodega - Anden - Cecinas": "2026-12-14T17:40:58.572991-03:00"
+    "Viña del Mar Bodega - Anden - Cecinas": "2026-12-14T17:40:58.572991-03:00",
+    "La Negra Bodega - Congelados Producto": "2026-12-14T19:13:42.081289-03:00",
+    "La Negra Bodega - Congelado Retorno": "2026-12-14T19:13:42.081289-03:00"
   },
   "site_down": false
 }
